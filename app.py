@@ -20,7 +20,7 @@ Alur satu balasan:
         orders.lookup() -> status pesanan (mock API kurir)
         |
         v
-    [3] RETRIEVAL BERSKOR (cosine similarity + Gemini embedding)
+    [3] RETRIEVAL BERSKOR (Chroma + Gemini embedding)
         ambil info toko yang relevan, buang skor di bawah ambang
         |
         v
@@ -53,8 +53,8 @@ import re
 import time
 from datetime import datetime
 
-import numpy as np
 import streamlit as st
+from langchain_chroma import Chroma
 from langchain_core.documents import Document
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 
@@ -79,11 +79,7 @@ MODEL_CHOICES = [
 # formatnya dipaksa lewat prompt + parser JSON yang toleran + fallback regex.
 
 TOP_K = 4
-# Ambang cosine similarity. Di bawah ini dokumen dianggap tidak relevan dan asisten
-# memilih mengaku tidak tahu. Skor tiap balasan tercatat di laporan sesi (bagian
-# Lampiran teknis) — kalau asisten terlalu sering bilang tidak tahu, turunkan;
-# kalau dia menjawab pakai info yang tidak nyambung, naikkan.
-MIN_RELEVANCE = 0.55
+MIN_RELEVANCE = 0.30
 REQUEST_TIMEOUT_SECONDS = 25
 SMALL_TALK_INTENTS = {"sapaan", "lain"}
 
@@ -97,9 +93,6 @@ ASUMSI = {
     "nilai_order_rata2": 95_000,
     "konversi_chat_selamat": 0.25,
 }
-# Jumlah chat minimum dalam satu sesi sebelum rasio "selesai tanpa admin" yang terukur
-# dipakai menggantikan asumsi di atas. Di bawah ini sampelnya terlalu kecil untuk jujur.
-MIN_SAMPEL_TERUKUR = 5
 
 FALLBACK_REPLY = (
     "Maaf kak, koneksi ke sistem lagi lemot 🙏 Chat kakak sudah masuk antrian, "
@@ -247,34 +240,7 @@ def route(router_llm, question: str, prior_messages: list) -> dict:
 # [3] Retrieval
 # ---------------------------------------------------------------------------
 
-class VectorStore:
-    """Pencarian semantik sederhana: cosine similarity di memori.
-
-    Basis pengetahuan UMKM ukurannya puluhan dokumen, bukan jutaan — vector
-    database seperti Chroma/FAISS di skala ini cuma menambah dependensi berat
-    (butuh wheel terkompilasi dan sqlite versi baru) tanpa menambah akurasi.
-    Satu matriks numpy sudah cukup dan bikin deploy-nya jauh lebih anti-gagal.
-    """
-
-    def __init__(self, docs: list[Document], embeddings):
-        self.docs = docs
-        self.embeddings = embeddings
-        vectors = embeddings.embed_documents([d.page_content for d in docs])
-        self.matrix = self._normalize(np.asarray(vectors, dtype="float32"))
-
-    @staticmethod
-    def _normalize(matrix: np.ndarray) -> np.ndarray:
-        norms = np.linalg.norm(matrix, axis=-1, keepdims=True)
-        return matrix / np.clip(norms, 1e-9, None)
-
-    def search(self, query: str, k: int = TOP_K) -> list[tuple[Document, float]]:
-        vector = self._normalize(np.asarray(self.embeddings.embed_query(query), dtype="float32"))
-        scores = self.matrix @ vector
-        top = np.argsort(-scores)[:k]
-        return [(self.docs[i], float(scores[i])) for i in top]
-
-
-def build_vectorstore(api_key: str) -> VectorStore:
+def build_vectorstore(api_key: str):
     docs = [
         Document(
             page_content=f"{e['question']}. {e['answer']}",
@@ -287,16 +253,22 @@ def build_vectorstore(api_key: str) -> VectorStore:
         google_api_key=api_key,
         request_options={"timeout": REQUEST_TIMEOUT_SECONDS},
     )
-    return VectorStore(docs, embeddings)
+    return Chroma.from_documents(docs, embedding=embeddings, collection_name="dapur_bu_sari_kb")
 
 
-def retrieve(vectorstore: VectorStore, query: str, k: int = TOP_K) -> list[tuple[Document, float]]:
+def retrieve(vectorstore, query: str, k: int = TOP_K) -> list[tuple[Document, float]]:
     """Ambil dokumen beserta skornya, buang yang jelas tidak relevan.
 
     Ini yang bikin asisten berani bilang 'saya cek dulu ke admin' hanya saat
     memang tidak ada info, bukan asal menempelkan dokumen terdekat apa pun.
     """
-    scored = run_with_timeout(vectorstore.search, query, k=k)
+    try:
+        scored = run_with_timeout(vectorstore.similarity_search_with_relevance_scores, query, k=k)
+    except (AttributeError, NotImplementedError):
+        docs = run_with_timeout(vectorstore.similarity_search, query, k=k)
+        return [(d, 1.0) for d in docs]
+
+    scored = [(d, float(s)) for d, s in scored]
     kept = [(d, s) for d, s in scored if s >= MIN_RELEVANCE]
     return kept or scored[:1]
 
@@ -477,41 +449,26 @@ def build_report(log: list[dict], model_name: str) -> str:
     ]
 
     # --- dampak bisnis ---
-    # Angka yang bisa diukur dari sesi ini dipakai; sisanya baru asumsi, dan tiap
-    # baris tabel menyebut sumbernya sendiri supaya penilai tahu mana yang mana.
     a = ASUMSI
-    rasio_terukur = auto / total
-    sampel_cukup = total >= MIN_SAMPEL_TERUKUR
-    rasio = rasio_terukur if sampel_cukup else a["rasio_otomatis"]
-    sumber_rasio = (
-        f"terukur ({total} chat sesi ini)"
-        if sampel_cukup
-        else f"asumsi — sesi ini baru {total} chat, terlalu sedikit"
-    )
-
-    def proyeksi(r: float) -> tuple[float, float]:
-        jam = a["chat_per_hari"] * r * a["menit_per_chat"] / 60 * 7
-        return jam, jam * 4.3 * a["biaya_admin_per_jam"]
-
-    jam_hemat_minggu, biaya_hemat_bulan = proyeksi(rasio)
+    rasio = a["rasio_otomatis"]
+    jam_hemat_minggu = a["chat_per_hari"] * rasio * a["menit_per_chat"] / 60 * 7
+    biaya_hemat_bulan = jam_hemat_minggu * 4.3 * a["biaya_admin_per_jam"]
     order_selamat = a["chat_per_hari"] * a["rasio_chat_hilang"] * 0.6 * 30
     omzet_bulan = order_selamat * a["nilai_order_rata2"] * a["konversi_chat_selamat"]
 
     lines += [
         "## 2. Proyeksi dampak bisnis",
         "",
-        "Angka yang bisa diukur dari sesi ini dipakai apa adanya. Sisanya asumsi skala toko,",
-        "bisa diubah di dict `ASUMSI` dalam `app.py`. Kolom sumber menyebut mana yang mana.",
+        "Asumsi (bisa diubah di `ASUMSI` dalam `app.py`):",
         "",
-        "| Masukan | Nilai | Sumber |",
-        "|---|---|---|",
-        f"| Chat masuk per hari | {a['chat_per_hari']} | asumsi skala toko |",
-        f"| Waktu admin balas manual | {a['menit_per_chat']} menit/chat | asumsi (tidak bisa diukur dari sesi ini) |",
-        f"| Biaya admin | {format_rupiah(a['biaya_admin_per_jam'])}/jam | asumsi |",
-        f"| Chat selesai tanpa admin | {rasio:.0%} | {sumber_rasio} |",
-        f"| Waktu balas asisten | {avg_latency:.1f} detik | terukur ({total} chat sesi ini) |",
-        f"| Chat batal karena telat dibalas | {a['rasio_chat_hilang']:.0%} | asumsi |",
-        f"| Nilai order rata-rata | {format_rupiah(a['nilai_order_rata2'])} | asumsi |",
+        "| Asumsi | Nilai |",
+        "|---|---|",
+        f"| Chat masuk per hari | {a['chat_per_hari']} |",
+        f"| Waktu admin balas manual | {a['menit_per_chat']} menit/chat |",
+        f"| Biaya admin | {format_rupiah(a['biaya_admin_per_jam'])}/jam |",
+        f"| Chat yang tidak butuh penilaian manusia | {rasio:.0%} |",
+        f"| Chat batal karena telat dibalas | {a['rasio_chat_hilang']:.0%} |",
+        f"| Nilai order rata-rata | {format_rupiah(a['nilai_order_rata2'])} |",
         "",
         "Hasil:",
         "",
@@ -523,8 +480,8 @@ def build_report(log: list[dict], model_name: str) -> str:
         "",
         f"**Cara bacanya.** Dari {a['chat_per_hari']} chat per hari, sekitar {rasio:.0%} adalah pertanyaan",
         "berulang — harga, ongkir, cara bayar, status pesanan — yang tidak butuh penilaian manusia.",
-        f"Di sesi ini asisten menyelesaikannya rata-rata {avg_latency:.1f} detik, dan itu berlaku 24 jam,",
-        "termasuk hari Minggu saat toko tutup tapi chat tetap masuk.",
+        "Asisten menyelesaikannya dalam hitungan detik, 24 jam, termasuk hari Minggu saat toko tutup",
+        "tapi chat tetap masuk.",
         "",
         "Sisanya — komplain, nego, permintaan custom — sengaja **tidak** dijawab otomatis, tapi dioper",
         "ke admin lengkap dengan konteks percakapannya. Jadi yang dikurangi bukan sentuhan manusia,",
@@ -533,35 +490,7 @@ def build_report(log: list[dict], model_name: str) -> str:
         "Angka omzet dihitung konservatif: dari chat yang tadinya hilang karena telat dibalas,",
         f"diasumsikan 60% berhasil dijawab tepat waktu dan {a['konversi_chat_selamat']:.0%} di antaranya jadi transaksi.",
         "",
-        "**Kalau rasio otomatisnya meleset.** Satu angka tunggal gampang dibantah, jadi ini rentangnya:",
-        "",
-        "| Chat selesai tanpa admin | Jam dihemat/minggu | Biaya dihemat/bulan |",
-        "|---|---|---|",
     ]
-    skenario = [(r, "") for r in (0.50, 0.60, 0.70, 0.80, 0.90) if abs(r - rasio) >= 0.02]
-    skenario.append((rasio, " ← dipakai di proyeksi atas"))
-    for r, tanda in sorted(skenario):
-        jam, biaya = proyeksi(r)
-        lines.append(f"| {r:.0%}{tanda} | {jam:.0f} jam | {format_rupiah(biaya)} |")
-    lines += [
-        "",
-        "Bahkan di skenario paling pesimis, separuh chat yang selesai sendiri masih menghapus",
-        "puluhan jam kerja admin per minggu.",
-        "",
-    ]
-    if not sampel_cukup:
-        lines += [
-            f"> Catatan: sesi ini hanya {total} chat, di bawah {MIN_SAMPEL_TERUKUR} yang dianggap cukup, jadi rasio",
-            "> otomatis di atas masih memakai asumsi. Jalankan sesi yang lebih panjang dengan variasi",
-            "> pertanyaan yang wajar untuk mendapat angka terukur.",
-            "",
-        ]
-    else:
-        lines += [
-            f"> Catatan: rasio {rasio:.0%} diukur dari {total} chat di sesi demo ini — cukup untuk gambaran,",
-            "> tapi bukan data produksi. Angka sebenarnya baru keluar setelah dipakai di chat asli.",
-            "",
-        ]
 
     # --- handoff ---
     handoffs = [t for t in log if t["escalate"] or t["unanswerable"]]
@@ -617,7 +546,7 @@ def build_report(log: list[dict], model_name: str) -> str:
         "    build_quote()   -> total belanja dari harga asli di katalog",
         "    orders.lookup() -> status pesanan (mock API kurir)",
         "   |",
-        f"[3] Retrieval berskor (cosine similarity + Gemini embedding, ambang {MIN_RELEVANCE})",
+        f"[3] Retrieval berskor (Chroma + Gemini embedding, ambang {MIN_RELEVANCE})",
         "   |",
         "[4] Penulis balasan (LLM, streaming)",
         "```",

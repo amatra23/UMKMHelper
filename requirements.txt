@@ -1,0 +1,5 @@
+streamlit>=1.40
+langchain-core>=0.3.0
+langchain-google-genai>=2.0.0
+langchain-chroma>=0.1.4
+chromadb>=0.5.0

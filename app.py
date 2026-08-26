@@ -1,54 +1,8 @@
-"""
-Dapur Bu Sari — Asisten Customer Service AI (WizAI AI Builder Challenge, Option 1)
-
-Prototipe asisten WhatsApp untuk UMKM Indonesia: menjawab pertanyaan produk, harga,
-ongkir, pembayaran, dan status pesanan secara otomatis, lalu mengoper ke admin manusia
-begitu percakapan butuh keputusan orang.
-
-Alur satu balasan:
-
-    pesan pelanggan
-        |
-        v
-    [1] ROUTER (LLM, output JSON)
-        maksud pesan, produk + jumlah, nomor order, perlu admin?, dan
-        pertanyaan yang ditulis ulang jadi mandiri
-        |
-        v
-    [2] TOOL DETERMINISTIK (Python murni)
-        build_quote()   -> total belanja dari harga asli di katalog
-        orders.lookup() -> status pesanan (mock API kurir)
-        |
-        v
-    [3] RETRIEVAL BERSKOR (Chroma + Gemini embedding)
-        ambil info toko yang relevan, buang skor di bawah ambang
-        |
-        v
-    [4] PENULIS BALASAN (LLM, streaming)
-        merangkai kalimat WhatsApp-an dari fakta di atas
-
-Pembagian ini yang bikin jawabannya tidak kaku tapi tetap tidak ngarang:
-angka datang dari Python, gaya bahasa datang dari LLM.
-
-Tampilannya sengaja bersih: yang kelihatan cuma chat, seperti yang dilihat pelanggan.
-Semua jejak teknis (router, skor retrieval, latensi) dicatat di belakang layar dan
-dikeluarkan lewat tombol "Unduh laporan sesi" — lihat build_report().
-
-Data toko ada di kb.py (katalog + kebijakan) dan orders.py (simulasi tracking).
-
-Jalankan lokal:
-    pip install -r requirements.txt
-    streamlit run app.py
-
-Deploy gratis:
-    push folder ini ke repo GitHub publik, lalu deploy di share.streamlit.io.
-    Simpan GEMINI_API_KEY di menu Secrets supaya kolom API key tidak muncul sama sekali.
-"""
-
 from __future__ import annotations
 
 import concurrent.futures
 import json
+import os
 import re
 import time
 from datetime import datetime
@@ -74,9 +28,8 @@ MODEL_CHOICES = [
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",  # paling hemat, cocok kalau volume chat besar
 ]
-# Catatan: di model Gemini 3.x, parameter temperature/top_p sudah deprecated dan
-# bisa diabaikan server. Makanya konsistensi router tidak digantungkan ke suhu 0 —
-# formatnya dipaksa lewat prompt + parser JSON yang toleran + fallback regex.
+# temperature sudah deprecated di Gemini 3.x, jadi format JSON router dijaga lewat
+# prompt + parser toleran + fallback regex, bukan lewat suhu 0.
 
 TOP_K = 4
 MIN_RELEVANCE = 0.30
@@ -394,7 +347,7 @@ def stream_reply(llm, prompt: str, meta: dict | None = None):
 
 
 # ---------------------------------------------------------------------------
-# Laporan — semua yang teknis keluar lewat sini, bukan lewat layar
+# Laporan
 # ---------------------------------------------------------------------------
 
 BULAN_ID = [
@@ -563,7 +516,7 @@ def build_report(log: list[dict], model_name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Tampilan — hanya chat
+# Tampilan
 # ---------------------------------------------------------------------------
 
 st.set_page_config(page_title=f"{BUSINESS_NAME} — Asisten AI", page_icon="🍱", layout="centered")
@@ -624,11 +577,22 @@ if "log" not in st.session_state:
     st.session_state.log = []
 
 
+def baca_api_key() -> str:
+    """Kunci dibaca di sisi server dari Secrets atau environment variable, tidak pernah
+    dikirim ke browser, jadi pengunjung tidak bisa melihatnya."""
+    try:
+        kunci = st.secrets.get("GEMINI_API_KEY", "")
+    except Exception:
+        kunci = ""
+    return kunci or os.environ.get("GEMINI_API_KEY", "")
+
+
+api_key = baca_api_key()
+
+
 def reset_chat():
     st.session_state.messages = [{"role": "assistant", "content": GREETING}]
 
-
-# --- sidebar: sisi toko, bukan sisi teknis ---------------------------------
 
 with st.sidebar:
     st.markdown(f"### 🍱 {BUSINESS_NAME}")
@@ -640,18 +604,7 @@ with st.sidebar:
     st.divider()
     st.button("Mulai chat baru", use_container_width=True, on_click=reset_chat)
 
-    try:
-        secret_key = st.secrets.get("GEMINI_API_KEY", "")
-    except Exception:
-        secret_key = ""
-
     with st.expander("Pengaturan"):
-        api_key = st.text_input(
-            "Gemini API key",
-            value=secret_key,
-            type="password",
-            help="Simpan di Secrets saat deploy supaya kolom ini tidak perlu diisi lagi.",
-        )
         model_name = st.selectbox("Model", MODEL_CHOICES, index=0)
         st.caption("Nomor order untuk uji coba: " + ", ".join(MOCK_ORDERS))
 
@@ -659,7 +612,7 @@ with st.sidebar:
         st.divider()
         st.download_button(
             "Unduh laporan sesi",
-            data=build_report(st.session_state.log, model_name if api_key else MODEL_CHOICES[0]),
+            data=build_report(st.session_state.log, model_name),
             file_name=f"laporan-sesi-{datetime.now():%Y%m%d-%H%M}.md",
             mime="text/markdown",
             use_container_width=True,
@@ -669,10 +622,7 @@ with st.sidebar:
 
 if not api_key:
     st.markdown("### Asisten AI — Dapur Bu Sari")
-    st.write(
-        "Buka **Pengaturan** di panel kiri dan masukkan Gemini API key untuk mulai. "
-        "Gratis tanpa kartu kredit di aistudio.google.com/apikey."
-    )
+    st.write("Asisten sedang tidak aktif. Silakan hubungi admin toko.")
     st.stop()
 
 
@@ -686,7 +636,7 @@ try:
     reply_llm = get_llm(api_key, model=model_name, temperature=0.6)
     router_llm = get_llm(api_key, model=model_name, temperature=0.0)
 except Exception as exc:  # noqa: BLE001
-    st.error(f"Belum bisa terhubung ke Gemini. Periksa API key di Pengaturan. Detail: {exc}")
+    st.error(f"Belum bisa terhubung ke Gemini. Detail: {exc}")
     st.stop()
 
 
